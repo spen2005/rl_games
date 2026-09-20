@@ -26,6 +26,8 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
 
         a2c_common.ContinuousA2CBase.__init__(self, base_name, params)
         obs_shape = self.obs_shape
+        if self.intr_reward_coef_embd is not None:
+            obs_shape = (self.obs_shape[0] + self.intr_reward_coef_embd.shape[1],)
         build_config = {
             'actions_num': self.actions_num,
             'input_shape': obs_shape,
@@ -33,7 +35,11 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             'value_size': self.env_info.get('value_size', 1),
             'normalize_value': self.normalize_value,
             'normalize_input': self.normalize_input,
+            'type': 'extra_param' if self.sapg_enabled else 'simple',
         }
+        if self.sapg_enabled:
+            build_config['coef_ids'] = self.intr_reward_coef_embd[::self.intr_coef_block_size, 0]
+            build_config['coef_id_idx'] = self.obs_shape[0]
 
         self.model = self.network.build(build_config)
         self.model.to(self.ppo_device)
@@ -106,7 +112,8 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         return_batch,
         mu,
         entropy,
-        rnn_masks
+        rnn_masks,
+        entropy_coef=None,
     ):
         a_loss = actor_loss_func(old_action_log_probs_batch, action_log_probs, advantage, self.ppo, curr_e_clip)
         if self.has_value_loss:
@@ -127,9 +134,15 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         else:
             b_loss = torch.zeros(1, device=self.ppo_device)
 
-        losses, sum_mask = torch_ext.apply_masks([a_loss.unsqueeze(1), c_loss, entropy.unsqueeze(1), b_loss.unsqueeze(1)], rnn_masks)
-        a_loss, c_loss, entropy, b_loss = losses[0], losses[1], losses[2], losses[3]
-        loss = a_loss + 0.5 * c_loss * self.critic_coef - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef
+        entropy_coef = self.entropy_coef if entropy_coef is None else entropy_coef
+        entropy_loss = entropy_coef * entropy
+        losses, sum_mask = torch_ext.apply_masks(
+            [a_loss.unsqueeze(1), c_loss, entropy.unsqueeze(1), b_loss.unsqueeze(1), entropy_loss.unsqueeze(1)],
+            rnn_masks,
+        )
+        a_loss, c_loss, entropy, b_loss, entropy_loss = losses
+        bounds_coef = self.bounds_loss_coef if self.bounds_loss_coef is not None else 0.0
+        loss = a_loss + 0.5 * c_loss * self.critic_coef - entropy_loss + b_loss * bounds_coef
         return loss, a_loss, c_loss, entropy, b_loss, sum_mask
 
     def calc_gradients(self, input_dict):
@@ -177,6 +190,12 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             mu = res_dict['mus']
             sigma = res_dict['sigmas']
 
+            entropy_coef = None
+            if self.sapg_enabled and self.config.get('expl_reward_type') == 'entropy':
+                coef_ids = self.intr_reward_coef_embd[::self.intr_coef_block_size, 0]
+                coef_indices = (obs_batch[:, -1].unsqueeze(1) == coef_ids).float().argmax(dim=1)
+                entropy_coef = self.intr_reward_coef[::self.intr_coef_block_size][coef_indices]
+
             loss, a_loss, c_loss, entropy, b_loss, sum_mask = self.calc_losses(
                 self.actor_loss_func,
                 old_action_log_probs_batch,
@@ -188,7 +207,8 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                 return_batch,
                 mu,
                 entropy,
-                rnn_masks
+                rnn_masks,
+                entropy_coef,
             )
 
             aux_loss = self.model.get_aux_loss()

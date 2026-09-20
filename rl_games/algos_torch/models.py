@@ -31,17 +31,20 @@ class BaseModel():
         normalize_value = config.get('normalize_value', False)
         normalize_input = config.get('normalize_input', False)
         value_size = config.get('value_size', 1)
+        extra_info_start_idx = config.get('coef_id_idx')
         return self.Network(self.network_builder.build(self.model_class, **config), obs_shape=obs_shape,
-            normalize_value=normalize_value, normalize_input=normalize_input, value_size=value_size)
+            normalize_value=normalize_value, normalize_input=normalize_input, value_size=value_size,
+            extra_info_start_idx=extra_info_start_idx)
 
 
 class BaseModelNetwork(nn.Module):
-    def __init__(self, obs_shape, normalize_value, normalize_input, value_size):
+    def __init__(self, obs_shape, normalize_value, normalize_input, value_size, extra_info_start_idx=None):
         nn.Module.__init__(self)
         self.obs_shape = obs_shape
         self.normalize_value = normalize_value
         self.normalize_input = normalize_input
         self.value_size = value_size
+        self.extra_info_start_idx = extra_info_start_idx
 
         if normalize_value:
             self.value_mean_std = torch.jit.script(RunningMeanStd((self.value_size,)))
@@ -49,11 +52,17 @@ class BaseModelNetwork(nn.Module):
             if isinstance(obs_shape, dict):
                 self.running_mean_std = torch.jit.script(RunningMeanStdObs(obs_shape))
             else:
-                self.running_mean_std = torch.jit.script(RunningMeanStd(obs_shape))
+                normalized_shape = (extra_info_start_idx,) if extra_info_start_idx is not None else obs_shape
+                self.running_mean_std = torch.jit.script(RunningMeanStd(normalized_shape))
 
     def norm_obs(self, observation):
         with torch.no_grad():
-            return self.running_mean_std(observation) if self.normalize_input else observation
+            if not self.normalize_input:
+                return observation
+            if self.extra_info_start_idx is None:
+                return self.running_mean_std(observation)
+            normalized = self.running_mean_std(observation[:, :self.extra_info_start_idx])
+            return torch.cat((normalized, observation[:, self.extra_info_start_idx:]), dim=1)
 
     def denorm_value(self, value):
         with torch.no_grad():

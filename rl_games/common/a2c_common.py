@@ -7,6 +7,7 @@ from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
 from rl_games.algos_torch import torch_ext
 from rl_games.common import schedulers
+from rl_games.common.sapg import choose_repeat_indices, filter_leader, shuffle_batch
 from rl_games.common.experience import ExperienceBuffer
 from rl_games.common.interval_summary_writer import IntervalSummaryWriter
 from rl_games.common.diagnostics import DefaultDiagnostics, PpoDiagnostics
@@ -344,6 +345,43 @@ class A2CBase(BaseAlgorithm):
         self.soft_aug = config['features'].get('soft_augmentation', None)
         self.aux_loss_dict = {}
 
+        self.expl_type = config.get('expl_type', 'none')
+        self.sapg_enabled = self.expl_type.startswith('mixed_expl')
+        self.use_others_experience = config.get('use_others_experience', 'none')
+        self.intr_reward_coef = None
+        self.intr_reward_coef_embd = None
+        if self.sapg_enabled:
+            if self.expl_type != 'mixed_expl_learn_param':
+                raise NotImplementedError(f"Unsupported SAPG exploration type: {self.expl_type}")
+            if config.get('expl_reward_type') != 'entropy':
+                raise NotImplementedError('The ported SAPG path currently supports entropy exploration')
+            if not isinstance(self.obs_shape, tuple) or len(self.obs_shape) != 1:
+                raise ValueError('SAPG requires a flat observation space')
+            if self.num_agents != 1:
+                raise NotImplementedError('The SAPG port currently supports single-agent environments')
+            if self.has_central_value:
+                raise NotImplementedError('The SAPG port currently supports actor-critic observations only')
+            if self.use_others_experience not in ('none', 'lf'):
+                raise ValueError("use_others_experience must be 'none' or 'lf' for SAPG")
+            self.intr_coef_block_size = int(config['expl_coef_block_size'])
+            if self.num_actors % self.intr_coef_block_size:
+                raise ValueError('num_actors must be divisible by expl_coef_block_size')
+            num_blocks = self.num_actors // self.intr_coef_block_size
+            configured_blocks = int(config.get('expl_num_blocks', num_blocks))
+            if configured_blocks != num_blocks:
+                raise ValueError(
+                    f'expl_num_blocks ({configured_blocks}) does not match num_actors / '
+                    f'expl_coef_block_size ({num_blocks})'
+                )
+            if self.use_others_experience != 'none' and num_blocks < 2:
+                raise ValueError('SAPG experience sharing requires at least two coefficient blocks')
+            env_ids = torch.arange(num_blocks, device=self.ppo_device).repeat_interleave(self.intr_coef_block_size)
+            coef_ids = torch.linspace(50.0, 0.0, num_blocks, device=self.ppo_device)
+            self.intr_reward_coef_embd = coef_ids[env_ids].unsqueeze(1)
+            coef_scale = float(config.get('expl_reward_coef_scale', 1.0))
+            self.intr_reward_coef = torch.linspace(0.5, 0.0, num_blocks, device=self.ppo_device)[env_ids]
+            self.intr_reward_coef.mul_(coef_scale)
+
     def trancate_gradients_and_step(self):
         if self.multi_gpu:
             # batch allreduce ops: see https://github.com/entity-neural-network/incubator/pull/220
@@ -494,7 +532,14 @@ class A2CBase(BaseAlgorithm):
             'has_central_value': self.has_central_value,
             'use_action_masks': self.use_action_masks
         }
-        self.experience_buffer = ExperienceBuffer(self.env_info, algo_info, self.ppo_device)
+        extra_dim = self.intr_reward_coef_embd.shape[1] if self.sapg_enabled else 0
+        self.experience_buffer = ExperienceBuffer(
+            self.env_info,
+            algo_info,
+            self.ppo_device,
+            extra_obs_dim=extra_dim,
+            extra_state_dim=extra_dim if self.has_central_value else 0,
+        )
 
         val_shape = (self.horizon_length, batch_size, self.value_size)
         current_rewards_shape = (batch_size, self.value_size)
@@ -563,16 +608,24 @@ class A2CBase(BaseAlgorithm):
         if self.is_tensor_obses:
             if self.value_size == 1:
                 rewards = rewards.unsqueeze(1)
-            return self.obs_to_tensors(obs), rewards.to(self.ppo_device), dones.to(self.ppo_device), infos
+            return self._append_sapg_embedding(self.obs_to_tensors(obs)), rewards.to(self.ppo_device), dones.to(self.ppo_device), infos
         else:
             if self.value_size == 1:
                 rewards = np.expand_dims(rewards, axis=1)
-            return self.obs_to_tensors(obs), torch.from_numpy(rewards).to(self.ppo_device, dtype=torch.float32), torch.from_numpy(dones).to(self.ppo_device), infos
+            return self._append_sapg_embedding(self.obs_to_tensors(obs)), torch.from_numpy(rewards).to(self.ppo_device, dtype=torch.float32), torch.from_numpy(dones).to(self.ppo_device), infos
+
+    def _append_sapg_embedding(self, obs):
+        if not self.sapg_enabled:
+            return obs
+        obs['obs'] = torch.cat((obs['obs'], self.intr_reward_coef_embd), dim=1)
+        if self.has_central_value:
+            obs['states'] = torch.cat((obs['states'], self.intr_reward_coef_embd), dim=1)
+        return obs
 
     def env_reset(self):
         obs = self.vec_env.reset()
         obs = self.obs_to_tensors(obs)
-        return obs
+        return self._append_sapg_embedding(obs)
 
     def discount_values(self, fdones, last_extrinsic_values, mb_fdones, mb_extrinsic_values, mb_rewards):
         lastgaelam = 0
@@ -840,7 +893,84 @@ class A2CBase(BaseAlgorithm):
         batch_dict['played_frames'] = self.batch_size
         batch_dict['step_time'] = step_time
 
+        if self.sapg_enabled:
+            extras = {
+                'rewards': mb_rewards,
+                'obs': self.experience_buffer.tensor_dict['obses'],
+                'last_obs': self.obs,
+                'dones': mb_fdones,
+                'last_dones': fdones,
+            }
+            return batch_dict, extras
         return batch_dict
+
+    def augment_batch_for_sapg(self, batch_dict, extras):
+        """Reuse follower rollouts under another exploration coefficient."""
+        num_blocks = self.num_actors // self.intr_coef_block_size
+        repeat_indices = choose_repeat_indices(num_blocks, self.config.get('off_policy_ratio', 1.0))
+        if self.multi_gpu:
+            dist.broadcast_object_list(repeat_indices, 0)
+
+        augmented = {}
+        for key, value in batch_dict.items():
+            if key in ('played_frames', 'step_time'):
+                augmented[key] = value
+            elif key in ('values', 'returns'):
+                continue
+            elif key == 'obses':
+                embeddings = torch.cat([
+                    torch.roll(self.intr_reward_coef_embd, self.intr_coef_block_size * index, dims=0)
+                    for index in repeat_indices
+                ])
+                observations = torch.cat([value] * len(repeat_indices))
+                observations[:, -1:] = embeddings.repeat_interleave(self.horizon_length, dim=0)
+                augmented[key] = filter_leader(observations, len(value), repeat_indices, num_blocks)
+            elif key == 'rnn_states':
+                augmented[key] = value
+            else:
+                repeated = torch.cat([value] * len(repeat_indices))
+                augmented[key] = filter_leader(repeated, len(value), repeat_indices, num_blocks)
+
+        returns = [batch_dict['returns']]
+        values = [batch_dict['values']]
+        for repeat_index in repeat_indices[1:]:
+            embedding = torch.roll(
+                self.intr_reward_coef_embd, self.intr_coef_block_size * repeat_index, dims=0
+            )
+            rollout_obs = extras['obs'].clone()
+            rollout_obs[:, :, -1:] = embedding.unsqueeze(0)
+            last_obs = extras['last_obs']['obs'].clone()
+            last_obs[:, -1:] = embedding
+
+            flat_obs = rollout_obs.reshape(-1, rollout_obs.shape[-1])
+            counterfactual_values = []
+            for start in range(0, len(flat_obs), 8192):
+                counterfactual_values.append(self.get_values({'obs': flat_obs[start:start + 8192]}))
+            counterfactual_values = torch.cat(counterfactual_values).reshape(
+                self.horizon_length, self.num_actors, self.value_size
+            )
+            last_values = self.get_values({'obs': last_obs})
+            all_values = torch.cat((counterfactual_values, last_values.unsqueeze(0)))
+            all_dones = torch.cat((extras['dones'], extras['last_dones'].unsqueeze(0)))
+            counterfactual_returns = extras['rewards'] + self.gamma * all_values[1:] * (
+                1.0 - all_dones[1:]
+            ).unsqueeze(-1)
+            returns.append(swap_and_flatten01(counterfactual_returns))
+            values.append(swap_and_flatten01(counterfactual_values))
+
+        augmented['returns'] = filter_leader(
+            torch.cat(returns), len(batch_dict['returns']), repeat_indices, num_blocks
+        )
+        augmented['values'] = filter_leader(
+            torch.cat(values), len(batch_dict['values']), repeat_indices, num_blocks
+        )
+        off_policy_mask = torch.zeros(len(torch.cat([batch_dict['returns']] * len(repeat_indices))),
+                                      dtype=torch.bool, device=self.ppo_device)
+        off_policy_mask[len(batch_dict['returns']):] = True
+        augmented['off_policy_mask'] = filter_leader(
+            off_policy_mask, len(batch_dict['returns']), repeat_indices, num_blocks
+        )
+        return augmented
 
     def play_steps_rnn(self):
         update_list = self.update_list
@@ -1233,9 +1363,18 @@ class ContinuousA2CBase(A2CBase):
         play_time_start = time.perf_counter()
         with torch.no_grad():
             if self.is_rnn:
+                if self.sapg_enabled:
+                    raise NotImplementedError('The SAPG port currently supports feed-forward policies')
                 batch_dict = self.play_steps_rnn()
             else:
-                batch_dict = self.play_steps()
+                rollout = self.play_steps()
+                if self.sapg_enabled:
+                    batch_dict, extras = rollout
+                    if self.use_others_experience != 'none':
+                        batch_dict = self.augment_batch_for_sapg(batch_dict, extras)
+                    batch_dict = shuffle_batch(batch_dict, self.horizon_length)
+                else:
+                    batch_dict = rollout
 
         play_time_end = time.perf_counter()
         update_time_start = time.perf_counter()

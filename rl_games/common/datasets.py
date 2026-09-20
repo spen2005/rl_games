@@ -29,6 +29,14 @@ class PPODataset(Dataset):
     def update_values_dict(self, values_dict):
         """Update the internal values dictionary."""
         self.values_dict = values_dict
+        if values_dict is not None and 'returns' in values_dict:
+            batch_size = len(values_dict['returns'])
+            if batch_size % self.minibatch_size:
+                raise ValueError(
+                    f"Augmented batch size ({batch_size}) must be divisible by minibatch size "
+                    f"({self.minibatch_size})."
+                )
+            self.length = batch_size // self.minibatch_size
 
     def update_mu_sigma(self, mu, sigma):
         """Update the mu and sigma values in the dataset."""

@@ -306,7 +306,7 @@ class ExperienceBuffer:
     """
     General experience buffer for on-policy algorithms.
     """
-    def __init__(self, env_info, algo_info, device, aux_tensor_dict=None):
+    def __init__(self, env_info, algo_info, device, aux_tensor_dict=None, extra_obs_dim=0, extra_state_dim=0):
         self.env_info = env_info
         self.algo_info = algo_info
         self.device = device
@@ -346,24 +346,28 @@ class ExperienceBuffer:
         # Add pinned-memory support for faster CPU→GPU copies
         self.use_pinned_memory = torch.cuda.is_available() and algo_info.get('use_pinned_memory', True)
 
-        self._init_from_env_info(self.env_info)
+        self._init_from_env_info(self.env_info, extra_obs_dim, extra_state_dim)
 
         self.aux_tensor_dict = aux_tensor_dict
         if self.aux_tensor_dict is not None:
             self._init_from_aux_dict(self.aux_tensor_dict)
 
-    def _init_from_env_info(self, env_info):
+    def _init_from_env_info(self, env_info, extra_obs_dim=0, extra_state_dim=0):
         obs_base_shape = self.obs_base_shape
         state_base_shape = self.state_base_shape
 
-        self.tensor_dict['obses'] = self._create_tensor_from_space(env_info['observation_space'], obs_base_shape)
+        self.tensor_dict['obses'] = self._create_tensor_from_space(
+            env_info['observation_space'], obs_base_shape, extra_obs_dim
+        )
         if self.has_central_value:
             # Some envs omit state_space despite central_value being enabled.
             # Fall back to observation_space and raise a clear error if even that is missing.
             state_space = env_info.get('state_space', None)
             if state_space is None:
                 state_space = env_info.get('observation_space', None)
-            self.tensor_dict['states'] = self._create_tensor_from_space(state_space, state_base_shape)
+            self.tensor_dict['states'] = self._create_tensor_from_space(
+                state_space, state_base_shape, extra_state_dim
+            )
 
         val_space = gym.spaces.Box(low=0, high=1, shape=(env_info.get('value_size', 1),))
         self.tensor_dict['rewards'] = self._create_tensor_from_space(val_space, obs_base_shape)
@@ -385,7 +389,7 @@ class ExperienceBuffer:
         for k, v in tensor_dict.items():
             self.tensor_dict[k] = self._create_tensor_from_space(gym.spaces.Box(low=0, high=1, shape=(v), dtype=np.float32), obs_base_shape)
 
-    def _create_tensor_from_space(self, space, base_shape):
+    def _create_tensor_from_space(self, space, base_shape, extra_dim=0):
         if space is None:
             # Make the failure explicit early instead of propagating None
             raise ValueError("Space is None while allocating tensors. Ensure env_info provides required spaces.")
@@ -395,7 +399,12 @@ class ExperienceBuffer:
 
         if space_type == 'Box':
             dtype = numpy_to_torch_dtype_dict[space.dtype]
-            tensor = torch.zeros(base_shape + space.shape, dtype=dtype, device=self.device)
+            shape = space.shape
+            if extra_dim:
+                if len(shape) != 1:
+                    raise ValueError('Extra observation fields require a flat Box space')
+                shape = (shape[0] + extra_dim,)
+            tensor = torch.zeros(base_shape + shape, dtype=dtype, device=self.device)
             if self.use_pinned_memory and self._on_cpu:
                 tensor = tensor.pin_memory()
             return tensor

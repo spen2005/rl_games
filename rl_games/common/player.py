@@ -77,6 +77,17 @@ class BasePlayer(object):
         self.max_steps = 108000 // 4
         self.device = torch.device(self.device_name)
 
+        self.expl_type = config.get('expl_type', 'none')
+        self.sapg_enabled = self.expl_type.startswith('mixed_expl')
+        self.sapg_coef_ids = None
+        if self.sapg_enabled:
+            num_blocks = int(config.get(
+                'expl_num_blocks', int(config['num_actors']) // int(config['expl_coef_block_size'])
+            ))
+            if num_blocks < 1:
+                raise ValueError('SAPG player requires expl_num_blocks or enough actors for one block')
+            self.sapg_coef_ids = torch.linspace(50.0, 0.0, num_blocks, device=self.device)
+
         self.evaluation = self.player_config.get("evaluation", False)
         self.update_checkpoint_freq = self.player_config.get("update_checkpoint_freq", 100)
         # if we run player as evaluation worker this will take care of loading new checkpoints
@@ -187,12 +198,20 @@ class BasePlayer(object):
         if self.value_size > 1:
             rewards = rewards[0]
         if self.is_tensor_obses:
-            return self.obs_to_torch(obs), rewards.cpu(), dones.cpu(), infos
+            return self._append_sapg_embedding(self.obs_to_torch(obs)), rewards.cpu(), dones.cpu(), infos
         else:
             if np.isscalar(dones):
                 rewards = np.expand_dims(np.asarray(rewards), 0)
                 dones = np.expand_dims(np.asarray(dones), 0)
-            return self.obs_to_torch(obs), torch.from_numpy(rewards), torch.from_numpy(dones), infos
+            return self._append_sapg_embedding(self.obs_to_torch(obs)), torch.from_numpy(rewards), torch.from_numpy(dones), infos
+
+    def _append_sapg_embedding(self, obs):
+        if not self.sapg_enabled:
+            return obs
+        coef_id = float(self.player_config.get('sapg_coef_id', 50.0))
+        if obs.ndim == 1:
+            return torch.cat((obs, obs.new_tensor([coef_id])))
+        return torch.cat((obs, obs.new_full((obs.shape[0], 1), coef_id)), dim=1)
 
     def obs_to_torch(self, obs):
         if isinstance(obs, dict):
@@ -237,7 +256,9 @@ class BasePlayer(object):
 
     def env_reset(self, env):
         obs = env.reset()
-        return self.obs_to_torch(obs)
+        if isinstance(obs, tuple) and len(obs) == 2 and isinstance(obs[1], dict):
+            obs = obs[0]   # gymnasium (obs, info) reset
+        return self._append_sapg_embedding(self.obs_to_torch(obs))
 
     def restore(self, fn):
         raise NotImplementedError('restore')

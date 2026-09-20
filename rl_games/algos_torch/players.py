@@ -28,6 +28,8 @@ class PpoPlayerContinuous(BasePlayer):
         self.normalize_value = self.config.get('normalize_value', False)
 
         obs_shape = self.obs_shape
+        if self.sapg_enabled:
+            obs_shape = (self.obs_shape[0] + 1,)
         config = {
             'actions_num': self.actions_num,
             'input_shape': obs_shape,
@@ -35,13 +37,19 @@ class PpoPlayerContinuous(BasePlayer):
             'value_size': self.env_info.get('value_size', 1),
             'normalize_value': self.normalize_value,
             'normalize_input': self.normalize_input,
+            'type': 'extra_param' if self.sapg_enabled else 'simple',
         } 
+        if self.sapg_enabled:
+            config['coef_ids'] = self.sapg_coef_ids
+            config['coef_id_idx'] = self.obs_shape[0]
         self.model = self.network.build(config)
         self.model.to(self.device)
         self.model.eval()
         self.is_rnn = self.model.is_rnn()
 
     def get_action(self, obs, is_deterministic = False):
+        if self.sapg_enabled and obs.shape[-1] == self.obs_shape[0]:
+            obs = self._append_sapg_embedding(obs)
         if self.has_batch_dimension == False:
             obs = unsqueeze_obs(obs)
         obs = self._preproc_obs(obs)

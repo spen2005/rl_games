@@ -205,6 +205,7 @@ class A2CBuilder(NetworkBuilder):
             input_shape = kwargs.pop('input_shape')
             self.value_size = kwargs.pop('value_size', 1)
             self.num_seqs = num_seqs = kwargs.pop('num_seqs', 1)
+            self.net_type = kwargs.pop('type', 'simple')
 
             NetworkBuilder.BaseNetwork.__init__(self)
             self.load(params)
@@ -212,6 +213,16 @@ class A2CBuilder(NetworkBuilder):
             self.critic_cnn = nn.Sequential()
             self.actor_mlp = nn.Sequential()
             self.critic_mlp = nn.Sequential()
+
+            if self.net_type == 'extra_param':
+                coef_ids = kwargs.pop('coef_ids')
+                self.register_buffer('coef_ids', coef_ids.detach().clone())
+                self.coef_id_idx = kwargs.pop('coef_id_idx')
+                param_size = kwargs.pop('param_size', 32)
+                self.extra_params = nn.Parameter(torch.randn(len(coef_ids), param_size))
+                if len(input_shape) != 1:
+                    raise ValueError('SAPG coefficient conditioning requires a flat observation')
+                input_shape = (self.coef_id_idx + param_size,)
 
             if self.has_cnn:
                 if self.permute_input:
@@ -293,7 +304,9 @@ class A2CBuilder(NetworkBuilder):
                 self.sigma_act = self.activations_factory.create(self.space_config['sigma_activation']) 
                 sigma_init = self.init_factory.create(**self.space_config['sigma_init'])
 
-                if self.fixed_sigma:
+                if self.fixed_sigma == 'coef_cond':
+                    self.sigma = nn.Parameter(torch.zeros(len(self.coef_ids), actions_num))
+                elif self.fixed_sigma:
                     self.sigma = nn.Parameter(torch.zeros(actions_num, requires_grad=True, dtype=torch.float32), requires_grad=True)
                 else:
                     self.sigma = torch.nn.Linear(out_size, actions_num)
@@ -321,6 +334,10 @@ class A2CBuilder(NetworkBuilder):
 
         def forward(self, obs_dict):
             obs = obs_dict['obs']
+            coef_indices = None
+            if self.net_type == 'extra_param':
+                coef_indices = (obs[:, self.coef_id_idx].unsqueeze(1) == self.coef_ids).float().argmax(dim=1)
+                obs = torch.cat((obs[:, :self.coef_id_idx], self.extra_params[coef_indices]), dim=1)
             states = obs_dict.get('rnn_states', None)
             dones = obs_dict.get('dones', None)
             bptt_len = obs_dict.get('bptt_len', 0)
@@ -410,7 +427,9 @@ class A2CBuilder(NetworkBuilder):
 
                 if self.is_continuous:
                     mu = self.mu_act(self.mu(a_out))
-                    if self.fixed_sigma:
+                    if self.fixed_sigma == 'coef_cond':
+                        sigma = self.sigma_act(self.sigma[coef_indices])
+                    elif self.fixed_sigma:
                         sigma = mu * 0.0 + self.sigma_act(self.sigma)
                     else:
                         sigma = self.sigma_act(self.sigma(a_out))
@@ -477,7 +496,9 @@ class A2CBuilder(NetworkBuilder):
                     return logits, value, states
                 if self.is_continuous:
                     mu = self.mu_act(self.mu(out))
-                    if self.fixed_sigma:
+                    if self.fixed_sigma == 'coef_cond':
+                        sigma = self.sigma_act(self.sigma[coef_indices])
+                    elif self.fixed_sigma:
                         sigma = self.sigma_act(self.sigma)
                     else:
                         sigma = self.sigma_act(self.sigma(out))
