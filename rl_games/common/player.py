@@ -77,8 +77,9 @@ class BasePlayer(object):
         self.max_steps = 108000 // 4
         self.device = torch.device(self.device_name)
 
-        self.expl_type = config.get('expl_type', 'none')
-        self.sapg_enabled = self.expl_type.startswith('mixed_expl')
+        self.epo_enabled = bool(config.get('epo', False) or config.get('epo_config', None))
+        self.expl_type = config.get('expl_type', 'mixed_expl_learn_param' if self.epo_enabled else 'none')
+        self.sapg_enabled = self.expl_type.startswith('mixed_expl') or self.epo_enabled
         self.sapg_coef_ids = None
         if self.sapg_enabled:
             num_blocks = int(config.get(

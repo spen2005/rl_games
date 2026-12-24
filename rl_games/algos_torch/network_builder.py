@@ -504,6 +504,47 @@ class A2CBuilder(NetworkBuilder):
                         sigma = self.sigma_act(self.sigma(out))
                     return mu, mu*0 + sigma, value, states
 
+        @torch.no_grad()
+        def evolve_extra_params(
+            self,
+            child_idx,
+            parent1_idx,
+            parent2_idx,
+            mutation_std=0.1,
+            crossover_alpha=0.5,
+            evolve_sigma=True,
+        ):
+            """In-place crossover + Gaussian mutation for an EPO latent embedding row."""
+            if self.net_type != 'extra_param':
+                raise RuntimeError("evolve_extra_params requires net_type == 'extra_param'")
+            child = (
+                crossover_alpha * self.extra_params.data[parent1_idx]
+                + (1.0 - crossover_alpha) * self.extra_params.data[parent2_idx]
+            )
+            if mutation_std > 0.0:
+                child = child + torch.randn_like(child) * mutation_std
+            self.extra_params.data[child_idx].copy_(child)
+            if evolve_sigma and self.is_continuous and self.fixed_sigma == 'coef_cond':
+                sigma_child = (
+                    crossover_alpha * self.sigma.data[parent1_idx]
+                    + (1.0 - crossover_alpha) * self.sigma.data[parent2_idx]
+                )
+                self.sigma.data[child_idx].copy_(sigma_child)
+
+        @torch.no_grad()
+        def merge_extra_params(self, merged_policies, replaced_policy, mutation_std=0.0):
+            """EPO-compatible wrapper for 2-parent crossover into replaced_policy."""
+            if len(merged_policies) != 2:
+                raise ValueError("merged_policies must contain exactly two parent indices")
+            self.evolve_extra_params(
+                child_idx=replaced_policy,
+                parent1_idx=merged_policies[0],
+                parent2_idx=merged_policies[1],
+                mutation_std=mutation_std,
+                crossover_alpha=0.5,
+                evolve_sigma=False,
+            )
+
         def is_separate_critic(self):
             return self.separate
 

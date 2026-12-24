@@ -47,15 +47,19 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         self.init_rnn_from_model(self.model)
         self.last_lr = float(self.last_lr)
         self.bound_loss_type = self.config.get('bound_loss_type', 'bound') # 'regularisation' or 'bound'
+        use_fused = torch.cuda.is_available() and 'cuda' in str(self.ppo_device)
         self.optimizer = optim.Adam(self.model.parameters(),
                                     float(self.last_lr),
                                     eps=1e-08,
                                     weight_decay=self.weight_decay,
-                                    fused=True)
+                                    fused=use_fused)
 
         if self.has_central_value:
+            state_shape = self.state_shape
+            if self.intr_reward_coef_embd is not None:
+                state_shape = (self.state_shape[0] + self.intr_reward_coef_embd.shape[1],)
             cv_config = {
-                'state_shape': self.state_shape,
+                'state_shape': state_shape,
                 'value_size': self.value_size,
                 'ppo_device': self.ppo_device,
                 'num_agents': self.num_agents,
@@ -69,8 +73,12 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                 'writter': self.writer,
                 'max_epochs': self.max_epochs,
                 'multi_gpu': self.multi_gpu,
-                'zero_rnn_on_done': self.zero_rnn_on_done
+                'zero_rnn_on_done': self.zero_rnn_on_done,
+                'net_type': 'extra_param' if self.sapg_enabled else 'simple',
             }
+            if self.sapg_enabled:
+                cv_config['coef_ids'] = self.intr_reward_coef_embd[::self.intr_coef_block_size, 0]
+                cv_config['coef_id_idx'] = self.state_shape[0]
             self.central_value_net = central_value.CentralValueTrain(**cv_config).to(self.ppo_device)
 
         self.use_experimental_cv = self.config.get('use_experimental_cv', True)

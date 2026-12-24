@@ -7,6 +7,7 @@ from rl_games.algos_torch.moving_mean_std import GeneralizedMovingStats
 from rl_games.algos_torch.self_play_manager import SelfPlayManager
 from rl_games.algos_torch import torch_ext
 from rl_games.common import schedulers
+from rl_games.common.epo import EPOPopulationManager
 from rl_games.common.sapg import choose_repeat_indices, filter_leader, shuffle_batch
 from rl_games.common.experience import ExperienceBuffer
 from rl_games.common.interval_summary_writer import IntervalSummaryWriter
@@ -345,24 +346,32 @@ class A2CBase(BaseAlgorithm):
         self.soft_aug = config['features'].get('soft_augmentation', None)
         self.aux_loss_dict = {}
 
+        self.epo_enabled = bool(config.get('epo', False) or config.get('epo_config', None))
+        if self.epo_enabled:
+            config.setdefault('expl_type', 'mixed_expl_learn_param')
+            config.setdefault('expl_reward_type', 'entropy')
+            config.setdefault('use_others_experience', 'lf')
+
         self.expl_type = config.get('expl_type', 'none')
         self.sapg_enabled = self.expl_type.startswith('mixed_expl')
         self.use_others_experience = config.get('use_others_experience', 'none')
         self.intr_reward_coef = None
         self.intr_reward_coef_embd = None
+        self.epo_manager = None
         if self.sapg_enabled:
             if self.expl_type != 'mixed_expl_learn_param':
-                raise NotImplementedError(f"Unsupported SAPG exploration type: {self.expl_type}")
-            if config.get('expl_reward_type') != 'entropy':
-                raise NotImplementedError('The ported SAPG path currently supports entropy exploration')
+                raise NotImplementedError(f"Unsupported SAPG/EPO exploration type: {self.expl_type}")
+            expl_reward_type = config.get('expl_reward_type', 'entropy')
+            if expl_reward_type not in ('entropy', 'none'):
+                raise NotImplementedError(f"Unsupported SAPG/EPO expl_reward_type: {expl_reward_type}")
             if not isinstance(self.obs_shape, tuple) or len(self.obs_shape) != 1:
-                raise ValueError('SAPG requires a flat observation space')
+                raise ValueError('SAPG/EPO requires a flat observation space')
+            if self.has_central_value and (not isinstance(self.state_shape, tuple) or len(self.state_shape) != 1):
+                raise ValueError('SAPG/EPO with asymmetric critic requires a flat state space')
             if self.num_agents != 1:
-                raise NotImplementedError('The SAPG port currently supports single-agent environments')
-            if self.has_central_value:
-                raise NotImplementedError('The SAPG port currently supports actor-critic observations only')
+                raise NotImplementedError('SAPG/EPO currently supports single-agent environments')
             if self.use_others_experience not in ('none', 'lf'):
-                raise ValueError("use_others_experience must be 'none' or 'lf' for SAPG")
+                raise ValueError("use_others_experience must be 'none' or 'lf' for SAPG/EPO")
             self.intr_coef_block_size = int(config['expl_coef_block_size'])
             if self.num_actors % self.intr_coef_block_size:
                 raise ValueError('num_actors must be divisible by expl_coef_block_size')
@@ -374,13 +383,24 @@ class A2CBase(BaseAlgorithm):
                     f'expl_coef_block_size ({num_blocks})'
                 )
             if self.use_others_experience != 'none' and num_blocks < 2:
-                raise ValueError('SAPG experience sharing requires at least two coefficient blocks')
+                raise ValueError('SAPG/EPO experience sharing requires at least two coefficient blocks')
             env_ids = torch.arange(num_blocks, device=self.ppo_device).repeat_interleave(self.intr_coef_block_size)
             coef_ids = torch.linspace(50.0, 0.0, num_blocks, device=self.ppo_device)
             self.intr_reward_coef_embd = coef_ids[env_ids].unsqueeze(1)
-            coef_scale = float(config.get('expl_reward_coef_scale', 1.0))
-            self.intr_reward_coef = torch.linspace(0.5, 0.0, num_blocks, device=self.ppo_device)[env_ids]
-            self.intr_reward_coef.mul_(coef_scale)
+            if expl_reward_type == 'entropy':
+                coef_scale = float(config.get('expl_reward_coef_scale', 1.0))
+                self.intr_reward_coef = torch.linspace(0.5, 0.0, num_blocks, device=self.ppo_device)[env_ids]
+                self.intr_reward_coef.mul_(coef_scale)
+            else:
+                self.intr_reward_coef = torch.zeros(self.num_actors, device=self.ppo_device)
+
+            if self.epo_enabled:
+                self.epo_manager = EPOPopulationManager(
+                    num_blocks=num_blocks,
+                    block_size=self.intr_coef_block_size,
+                    device=self.ppo_device,
+                    config=config.get('epo_config', {}),
+                )
 
     def trancate_gradients_and_step(self):
         if self.multi_gpu:
@@ -702,6 +722,9 @@ class A2CBase(BaseAlgorithm):
             state['assymetric_vf_nets'] = self.central_value_net.state_dict()
             state['assymetric_vf_optimizer'] = self.central_value_net.optimizer.state_dict()
 
+        if self.epo_manager is not None:
+            state['epo_state'] = self.epo_manager.state_dict()
+
         # This is actually the best reward ever achieved. last_mean_rewards is perhaps not the best variable name
         # We save it to the checkpoint to prevent overriding the "best ever" checkpoint upon experiment restart
         state['last_mean_rewards'] = self.last_mean_rewards
@@ -723,6 +746,9 @@ class A2CBase(BaseAlgorithm):
             self.central_value_net.load_state_dict(weights['assymetric_vf_nets'])
             if 'assymetric_vf_optimizer' in weights:
                 self.central_value_net.optimizer.load_state_dict(weights['assymetric_vf_optimizer'])
+
+        if self.epo_manager is not None and 'epo_state' in weights:
+            self.epo_manager.load_state_dict(weights['epo_state'])
 
         self.optimizer.load_state_dict(weights['optimizer'])
 
@@ -871,6 +897,8 @@ class A2CBase(BaseAlgorithm):
             self.game_rewards.update(self.current_rewards[env_done_indices])
             self.game_shaped_rewards.update(self.current_shaped_rewards[env_done_indices])
             self.game_lengths.update(self.current_lengths[env_done_indices])
+            if self.epo_manager is not None and env_done_indices.numel() > 0:
+                self.epo_manager.update_from_dones(env_done_indices, self.current_rewards, infos)
             self.algo_observer.process_infos(infos, env_done_indices)
 
             not_dones_unsq = (1.0 - self.dones.float()).unsqueeze(1)
@@ -901,6 +929,8 @@ class A2CBase(BaseAlgorithm):
                 'dones': mb_fdones,
                 'last_dones': fdones,
             }
+            if self.has_central_value:
+                extras['states'] = self.experience_buffer.tensor_dict['states']
             return batch_dict, extras
         return batch_dict
 
@@ -911,20 +941,22 @@ class A2CBase(BaseAlgorithm):
         if self.multi_gpu:
             dist.broadcast_object_list(repeat_indices, 0)
 
+        embeddings = torch.cat([
+            torch.roll(self.intr_reward_coef_embd, self.intr_coef_block_size * index, dims=0)
+            for index in repeat_indices
+        ])
+        tiled_embeddings = embeddings.repeat_interleave(self.horizon_length, dim=0)
+
         augmented = {}
         for key, value in batch_dict.items():
             if key in ('played_frames', 'step_time'):
                 augmented[key] = value
             elif key in ('values', 'returns'):
                 continue
-            elif key == 'obses':
-                embeddings = torch.cat([
-                    torch.roll(self.intr_reward_coef_embd, self.intr_coef_block_size * index, dims=0)
-                    for index in repeat_indices
-                ])
-                observations = torch.cat([value] * len(repeat_indices))
-                observations[:, -1:] = embeddings.repeat_interleave(self.horizon_length, dim=0)
-                augmented[key] = filter_leader(observations, len(value), repeat_indices, num_blocks)
+            elif key in ('obses', 'states'):
+                repeated = torch.cat([value] * len(repeat_indices))
+                repeated[:, -1:] = tiled_embeddings
+                augmented[key] = filter_leader(repeated, len(value), repeat_indices, num_blocks)
             elif key == 'rnn_states':
                 augmented[key] = value
             else:
@@ -937,19 +969,27 @@ class A2CBase(BaseAlgorithm):
             embedding = torch.roll(
                 self.intr_reward_coef_embd, self.intr_coef_block_size * repeat_index, dims=0
             )
-            rollout_obs = extras['obs'].clone()
-            rollout_obs[:, :, -1:] = embedding.unsqueeze(0)
-            last_obs = extras['last_obs']['obs'].clone()
-            last_obs[:, -1:] = embedding
+            if self.has_central_value:
+                rollout_val_in = extras['states'].clone()
+                rollout_val_in[:, :, -1:] = embedding.unsqueeze(0)
+                last_val_in = extras['last_obs']['states'].clone()
+                last_val_in[:, -1:] = embedding
+                val_key = 'states'
+            else:
+                rollout_val_in = extras['obs'].clone()
+                rollout_val_in[:, :, -1:] = embedding.unsqueeze(0)
+                last_val_in = extras['last_obs']['obs'].clone()
+                last_val_in[:, -1:] = embedding
+                val_key = 'obs'
 
-            flat_obs = rollout_obs.reshape(-1, rollout_obs.shape[-1])
+            flat_val_in = rollout_val_in.reshape(-1, rollout_val_in.shape[-1])
             counterfactual_values = []
-            for start in range(0, len(flat_obs), 8192):
-                counterfactual_values.append(self.get_values({'obs': flat_obs[start:start + 8192]}))
+            for start in range(0, len(flat_val_in), 8192):
+                counterfactual_values.append(self.get_values({val_key: flat_val_in[start:start + 8192]}))
             counterfactual_values = torch.cat(counterfactual_values).reshape(
                 self.horizon_length, self.num_actors, self.value_size
             )
-            last_values = self.get_values({'obs': last_obs})
+            last_values = self.get_values({val_key: last_val_in})
             all_values = torch.cat((counterfactual_values, last_values.unsqueeze(0)))
             all_dones = torch.cat((extras['dones'], extras['last_dones'].unsqueeze(0)))
             counterfactual_returns = extras['rewards'] + self.gamma * all_values[1:] * (
@@ -1029,6 +1069,8 @@ class A2CBase(BaseAlgorithm):
             self.game_rewards.update(self.current_rewards[env_done_indices])
             self.game_shaped_rewards.update(self.current_shaped_rewards[env_done_indices])
             self.game_lengths.update(self.current_lengths[env_done_indices])
+            if self.epo_manager is not None and env_done_indices.numel() > 0:
+                self.epo_manager.update_from_dones(env_done_indices, self.current_rewards, infos)
             self.algo_observer.process_infos(infos, env_done_indices)
 
             not_dones_unsq = (1.0 - self.dones.float()).unsqueeze(1)
@@ -1527,13 +1569,40 @@ class ContinuousA2CBase(A2CBase):
             self.dataset.update_values_dict(None)
             should_exit = False
 
+            curr_frames = self.curr_frames * self.world_size if self.multi_gpu else self.curr_frames
+            next_frame = self.frame + curr_frames
+
+            if self.epo_manager is not None:
+                cv_net = self.central_value_net.model.a2c_network if self.has_central_value else None
+                cv_opt = self.central_value_net.optimizer if self.has_central_value else None
+                epo_summary = self.epo_manager.maybe_evolve(
+                    frame=next_frame // self.num_agents,
+                    epoch=epoch_num,
+                    actor_network=self.model.a2c_network,
+                    actor_optimizer=self.optimizer,
+                    central_critic_network=cv_net,
+                    central_critic_optimizer=cv_opt,
+                    multi_gpu=self.multi_gpu,
+                    global_rank=self.global_rank,
+                    writer=self.writer,
+                )
+                if epo_summary is not None and self.global_rank == 0 and self.print_stats:
+                    print(
+                        f"[EPO gen {epo_summary['generation']}] "
+                        f"best={epo_summary['best_fitness']:.2f} "
+                        f"mean={epo_summary['mean_fitness']:.2f} "
+                        f"worst={epo_summary['worst_fitness']:.2f} "
+                        f"master={epo_summary['master_fitness']:.2f} "
+                        f"replaced={epo_summary['replaced']} elites={epo_summary['elites']}"
+                    )
+
             if self.global_rank == 0:
                 self.diagnostics.epoch(self, current_epoch=epoch_num)
                 # do we need scaled_time?
                 scaled_time = self.num_agents * sum_time
                 scaled_play_time = self.num_agents * play_time
-                curr_frames = self.curr_frames * self.world_size if self.multi_gpu else self.curr_frames
-                self.frame += curr_frames
+                self.frame = next_frame
+                frame = self.frame // self.num_agents
 
                 print_statistics(self.print_stats, curr_frames, step_time, scaled_play_time, scaled_time, 
                                 epoch_num, self.max_epochs, frame, self.max_frames)

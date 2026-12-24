@@ -17,7 +17,7 @@ class CentralValueTrain(nn.Module):
     def __init__(
         self, state_shape, value_size, ppo_device, num_agents, horizon_length, num_actors,
         num_actions, seq_length, normalize_value, network, config, writter, max_epochs,
-        multi_gpu, zero_rnn_on_done
+        multi_gpu, zero_rnn_on_done, net_type='simple', coef_ids=None, coef_id_idx=None
     ):
         nn.Module.__init__(self)
 
@@ -48,7 +48,11 @@ class CentralValueTrain(nn.Module):
             'num_seqs': num_actors,
             'normalize_input': self.normalize_input,
             'normalize_value': self.normalize_value,
+            'type': net_type,
         }
+        if net_type == 'extra_param':
+            state_config['coef_ids'] = coef_ids
+            state_config['coef_id_idx'] = coef_id_idx
 
         self.model = network.build(state_config)
         self.lr = float(config['learning_rate'])
@@ -81,12 +85,13 @@ class CentralValueTrain(nn.Module):
         self.writter = writter
         self.weight_decay = config.get('weight_decay', 0.0)
         self.model = self.model.to(self.ppo_device)  # Move explicitly to the device
+        use_fused = torch.cuda.is_available() and 'cuda' in str(self.ppo_device)
         self.optimizer = torch.optim.Adam(
             self.model.parameters(),
             float(self.lr),
             eps=1e-08,
             weight_decay=self.weight_decay,
-            fused=True
+            fused=use_fused
         )
         self.frame = 0
         self.epoch_num = 0
@@ -256,14 +261,15 @@ class CentralValueTrain(nn.Module):
                 break
             for i in range(len(self.dataset)):
                 # Use mixed precision for training
-                with torch.amp.autocast('cuda', enabled=self.mixed_precision):
+                with torch.amp.autocast('cuda', enabled=self.mixed_precision, dtype=torch.bfloat16):
                     loss += self.train_critic(self.dataset[i])
 
             if self.normalize_input:
                 # don't need to update statistics more than one miniepoch
                 self.model.running_mean_std.eval()
 
-        avg_loss = loss / (self.mini_epoch * self.num_minibatches)
+        num_batches = max(len(self.dataset), 1)
+        avg_loss = loss / (self.mini_epoch * num_batches)
 
         self.epoch_num += 1
         self.lr, _ = self.scheduler.update(self.lr, 0, self.epoch_num, 0, 0)
