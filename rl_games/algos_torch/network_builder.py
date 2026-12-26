@@ -433,6 +433,8 @@ class A2CBuilder(NetworkBuilder):
                         sigma = mu * 0.0 + self.sigma_act(self.sigma)
                     else:
                         sigma = self.sigma_act(self.sigma(a_out))
+                    if self.min_logstd is not None or self.max_logstd is not None:
+                        sigma = torch.clamp(sigma, min=self.min_logstd, max=self.max_logstd)
 
                     return mu, sigma, value, states
             else:
@@ -502,6 +504,8 @@ class A2CBuilder(NetworkBuilder):
                         sigma = self.sigma_act(self.sigma)
                     else:
                         sigma = self.sigma_act(self.sigma(out))
+                    if self.min_logstd is not None or self.max_logstd is not None:
+                        sigma = torch.clamp(sigma, min=self.min_logstd, max=self.max_logstd)
                     return mu, mu*0 + sigma, value, states
 
         @torch.no_grad()
@@ -529,6 +533,8 @@ class A2CBuilder(NetworkBuilder):
                     crossover_alpha * self.sigma.data[parent1_idx]
                     + (1.0 - crossover_alpha) * self.sigma.data[parent2_idx]
                 )
+                if self.min_logstd is not None or self.max_logstd is not None:
+                    sigma_child = torch.clamp(sigma_child, min=self.min_logstd, max=self.max_logstd)
                 self.sigma.data[child_idx].copy_(sigma_child)
 
         @torch.no_grad()
@@ -597,6 +603,8 @@ class A2CBuilder(NetworkBuilder):
                 if self.is_continuous:
                     self.space_config = params['space']['continuous']
                     self.fixed_sigma = self.space_config['fixed_sigma']
+                    self.min_logstd = self.space_config.get('min_logstd', None)
+                    self.max_logstd = self.space_config.get('max_logstd', None)
                 elif self.is_discrete:
                     self.space_config = params['space']['discrete']
                 elif self.is_multi_discrete:
